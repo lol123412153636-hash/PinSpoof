@@ -30,7 +30,12 @@ import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityManager;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityService;
+import android.view.accessibility.AccessibilityServiceInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import java.lang.reflect.Method;
@@ -42,13 +47,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/**
- * Runtime hook targets merged into the patched APK by PinSpoof v1.5.0 Morphe Patch.
- * Patch-time options are configured via Morphe Manager / CLI Patching Options.
- */
 @SuppressWarnings({"unused", "deprecation"})
 public final class PinSpoofHooks {
     private static final String TAG = "PinSpoof";
+
     private static final String WEBVIEW_STEALTH_JS =
             "(function(){"
                     + "if(window.__pinspoofStealthApplied)return;"
@@ -94,6 +96,7 @@ public final class PinSpoofHooks {
     };
 
     private static volatile boolean spoofedPinned = false;
+    private static volatile String cachedSelfPkg = null;
 
     private PinSpoofHooks() {
     }
@@ -353,9 +356,148 @@ public final class PinSpoofHooks {
         }
     }
 
-    public static List<?> getEnabledAccessibilityServiceList(AccessibilityManager am, int feedbackTypeFlags) {
-        log("AccessibilityManager.getEnabledAccessibilityServiceList() -> emptyList");
-        return Collections.emptyList();
+    // ---------------------------------------------------------------------
+    // Accessibility / overlay filtering
+    // ---------------------------------------------------------------------
+
+    /** Best-effort package name of the patched app process. */
+    private static String selfPackageName() {
+        if (cachedSelfPkg != null) {
+            return cachedSelfPkg;
+        }
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Method m = at.getMethod("currentPackageName");
+            Object res = m.invoke(null);
+            if (res instanceof String) {
+                cachedSelfPkg = (String) res;
+                return cachedSelfPkg;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    /**
+     * Filter getEnabledAccessibilityServiceList() so the app sees only its own
+     * accessibility service(s), hiding every other accessibility service.
+     */
+    public static List<AccessibilityServiceInfo> getEnabledAccessibilityServiceListFiltered(
+            AccessibilityManager am, int feedbackTypeFlags) {
+        if (am == null) {
+            return Collections.emptyList();
+        }
+        List<AccessibilityServiceInfo> raw = am.getEnabledAccessibilityServiceList(feedbackTypeFlags);
+        if (raw == null) {
+            return Collections.emptyList();
+        }
+        String self = selfPackageName();
+        if (self == null) {
+            log("getEnabledAccessibilityServiceList() -> raw (self package unknown)");
+            return raw;
+        }
+        List<AccessibilityServiceInfo> out = new ArrayList<>();
+        for (AccessibilityServiceInfo info : raw) {
+            if (info == null) {
+                continue;
+            }
+            String idPkg = null;
+            String id = info.getId();
+            if (id != null) {
+                int slash = id.indexOf('/');
+                idPkg = slash >= 0 ? id.substring(0, slash) : id;
+            }
+            String resPkg = null;
+            if (info.resolveInfo != null && info.resolveInfo.serviceInfo != null) {
+                resPkg = info.resolveInfo.serviceInfo.packageName;
+            }
+            if (self.equals(idPkg) || self.equals(resPkg)) {
+                out.add(info);
+            } else {
+                log("Filtered accessibility service: " + id);
+            }
+        }
+        log("getEnabledAccessibilityServiceList() -> self only, size=" + out.size());
+        return out;
+    }
+
+    /** Kept for backward compatibility with the old patch. */
+    public static List<?> getEnabledAccessibilityServiceList(
+            AccessibilityManager am, int feedbackTypeFlags) {
+        return getEnabledAccessibilityServiceListFiltered(am, feedbackTypeFlags);
+    }
+
+    /** Filter AccessibilityService.getWindows() to the app's own windows. */
+    public static List<AccessibilityWindowInfo> getWindowsFiltered(AccessibilityService service) {
+        if (service == null) {
+            return Collections.emptyList();
+        }
+        List<AccessibilityWindowInfo> raw = service.getWindows();
+        if (raw == null) {
+            return Collections.emptyList();
+        }
+        String self = selfPackageName();
+        if (self == null) {
+            return raw;
+        }
+        List<AccessibilityWindowInfo> out = new ArrayList<>();
+        for (AccessibilityWindowInfo w : raw) {
+            if (w == null) {
+                continue;
+            }
+            String pkg = null;
+            try {
+                AccessibilityNodeInfo root = w.getRoot();
+                if (root != null && root.getPackageName() != null) {
+                    pkg = root.getPackageName().toString();
+                }
+            } catch (Throwable ignored) {
+            }
+            if (pkg == null || self.equals(pkg)) {
+                out.add(w);
+            } else {
+                log("Filtered AccessibilityWindowInfo from " + pkg);
+            }
+        }
+        return out;
+    }
+
+    /** Filter getRootInActiveWindow() if the active window is another package. */
+    public static AccessibilityNodeInfo getRootInActiveWindowFiltered(AccessibilityService service) {
+        if (service == null) {
+            return null;
+        }
+        AccessibilityNodeInfo node = service.getRootInActiveWindow();
+        if (node == null) {
+            return null;
+        }
+        String self = selfPackageName();
+        if (self == null) {
+            return node;
+        }
+        CharSequence pkg = node.getPackageName();
+        if (pkg != null && !self.equals(pkg.toString())) {
+            log("Filtered getRootInActiveWindow() from " + pkg);
+            return null;
+        }
+        return node;
+    }
+
+    /** Drop accessibility events originating from packages other than the app. */
+    public static boolean shouldDropAccessibilityEvent(AccessibilityEvent event) {
+        if (event == null) {
+            return false;
+        }
+        String self = selfPackageName();
+        if (self == null) {
+            return false;
+        }
+        CharSequence pkg = event.getPackageName();
+        if (pkg != null && !self.equals(pkg.toString())) {
+            log("Dropped AccessibilityEvent from " + pkg);
+            return true;
+        }
+        return false;
     }
 
     public static boolean canDrawOverlays(Context context) {
@@ -606,4 +748,4 @@ public final class PinSpoofHooks {
         log("DevicePolicyManager.isLockTaskPermitted(" + pkg + ") -> true");
         return true;
     }
-}
+    }
